@@ -196,17 +196,78 @@ public class WikilocExtractorPlugin extends Plugin {
                     "       count++;" +
                     "       if (typeof window.mapData !== 'undefined' && window.mapData.mapData && window.mapData.mapData.length > 0) {" +
                     "           clearInterval(interval);" +
-                    "           var measures = (typeof window.spaMeasures !== 'undefined') ? window.spaMeasures : null;" +
-                    "           var authorEl = document.querySelector('.trail-by-author, .author-name, [data-role=\"author-name\"]');" +
-                    "           var activityEl = document.querySelector('.trail-activity, .activity-name, .trail-activity-name');" +
-                    "           var locationEl = document.querySelector('.trail-near, .location-name');" +
+                    "           var html = '';" +
+                    "           try { html = document.documentElement ? document.documentElement.innerHTML : ''; } catch(e) {}" +
+                    "           var measures = (typeof window.spaMeasures !== 'undefined' && window.spaMeasures) ? window.spaMeasures : null;" +
+                    "           if (!measures && html) {" +
+                    "               try {" +
+                    "                   var mm = html.match(/spaMeasures\\s*:\\s*(\\{[\\s\\S]*?\\})\\s*[,}\\n]/);" +
+                    "                   if (mm && mm[1]) { measures = JSON.parse(mm[1]); }" +
+                    "               } catch(e) {}" +
+                    "           }" +
+                    "           var domTime = '';" +
+                    "           try {" +
+                    "               var timeNodes = document.querySelectorAll('.d-item, .trail-data-item, .stat-item, dl div, [class*=\"stat\"], [class*=\"measure\"]');" +
+                    "               for (var i = 0; i < timeNodes.length; i++) {" +
+                    "                   var txt = (timeNodes[i].innerText || '').trim();" +
+                    "                   if (/^(?:tiempo|time|temps|duraci[oó]n|duration|moving time|tiempo en movimiento)/i.test(txt)) {" +
+                    "                       var tm = txt.match(/(\\d+\\s*(?:h|horas?|hours?)\\s*(?:\\d+\\s*(?:min|m)\\b)?|\\d+\\s*(?:min|minutos?)\\b)/i);" +
+                    "                       if (tm && tm[1]) { domTime = tm[1].trim(); break; }" +
+                    "                   }" +
+                    "               }" +
+                    "           } catch(e) {}" +
+                    "           var activity = '';" +
+                    "           try {" +
+                    "               var actMatch = html.match(/trailPictogramText[\"']?\\s*:\\s*[\"']([^\"']+)[\"']/i);" +
+                    "               if (actMatch && actMatch[1]) { activity = actMatch[1].trim(); }" +
+                    "           } catch(e) {}" +
+                    "           if (!activity) {" +
+                    "               try {" +
+                    "                   var activityEl = document.querySelector('.trail-activity, .activity-name, .trail-activity-name, [data-testid=\"activity-name\"], .trail-header [class*=\"activity\"], .trail-info [class*=\"activity\"]');" +
+                    "                   if (activityEl) { activity = (activityEl.innerText || '').trim(); }" +
+                    "               } catch(e) {}" +
+                    "           }" +
+                    "           var pictogramClass = '';" +
+                    "           try {" +
+                    "               var picEl = document.querySelector('[class*=\"pictogram-\"], .pictogram, [class*=\"activity-icon\"]');" +
+                    "               if (picEl && picEl.className) { pictogramClass = String(picEl.className); }" +
+                    "           } catch(e) {}" +
+                    "           var author = '';" +
+                    "           try {" +
+                    "               var authMatch = html.match(/trailByAuthor[\"']?\\s*:\\s*[\"'](?:por(?:&nbsp;|\\s)+)?([^\"']+)[\"']/i);" +
+                    "               if (authMatch && authMatch[1]) { author = authMatch[1].trim(); }" +
+                    "           } catch(e) {}" +
+                    "           if (!author) {" +
+                    "               try {" +
+                    "                   var authorEl = document.querySelector('.trail-by-author, .author-name, [data-role=\"author-name\"]');" +
+                    "                   if (authorEl) { author = (authorEl.innerText || '').replace(/^por\\s*/i, '').trim(); }" +
+                    "               } catch(e) {}" +
+                    "           }" +
+                    "           var locationTxt = '';" +
+                    "           try {" +
+                    "               var locMatch = html.match(/class=\"trail-near\"[^>]*>[\\s\\S]*?<p>(?:cerca de(?:&nbsp;|\\s)+)?([^<]+)<\\/p>/i);" +
+                    "               if (locMatch && locMatch[1]) { locationTxt = locMatch[1].trim(); }" +
+                    "           } catch(e) {}" +
+                    "           if (!locationTxt) {" +
+                    "               try {" +
+                    "                   var locationEl = document.querySelector('.trail-near, .location-name');" +
+                    "                   if (locationEl) { locationTxt = (locationEl.innerText || '').replace(/^cerca de\\s*/i, '').trim(); }" +
+                    "               } catch(e) {}" +
+                    "           }" +
+                    "           var canonicalEl = document.querySelector('link[rel=\"canonical\"]');" +
+                    "           var metaDescEl = document.querySelector('meta[name=\"description\"], meta[property=\"og:description\"]');" +
                     "           var payload = {" +
                     "               mapData: window.mapData.mapData," +
                     "               waypoints: window.mapData.waypoints || []," +
                     "               measures: measures," +
-                    "               author: authorEl ? authorEl.innerText.replace(/^por\\s*/i, '').trim() : ''," +
-                    "               activity: activityEl ? activityEl.innerText.trim() : ''," +
-                    "               location: locationEl ? locationEl.innerText.replace(/^cerca de\\s*/i, '').trim() : ''," +
+                    "               domTime: domTime," +
+                    "               author: author," +
+                    "               activity: activity," +
+                    "               pictogramClass: pictogramClass," +
+                    "               location: locationTxt," +
+                    "               finalUrl: window.location.href || ''," +
+                    "               canonicalUrl: canonicalEl ? (canonicalEl.href || '') : ''," +
+                    "               metaDescription: metaDescEl ? (metaDescEl.getAttribute('content') || '') : ''," +
                     "               title: document.title || ''" +
                     "           };" +
                     "           window.WikilocAndroidBridge.onTrailExtracted(JSON.stringify(payload));" +

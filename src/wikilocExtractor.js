@@ -1,5 +1,30 @@
 import { SAMPLE_ROUTE } from './sampleData.js';
 import { Capacitor } from '@capacitor/core';
+import {
+  detectActivityProfile,
+  estimateTimeForActivity,
+  getActivityProfile
+} from './activityProfile.js';
+
+/**
+ * Helper to pick the best canonical Wikiloc URL (preferring pretty URLs with activity slug)
+ */
+function pickBestUrl(candidates = []) {
+  const valid = candidates.filter(u => typeof u === 'string' && u.trim().length > 0);
+  // Prefer a full wikiloc URL that already contains a descriptive activity slug (not view.do / open-trail-link.do)
+  const pretty = valid.find(u =>
+    /^https?:\/\//i.test(u) &&
+    /wikiloc\.com\//i.test(u) &&
+    !/\/wikiloc\/(?:view|open-trail-link)\.do/i.test(u)
+  );
+  if (pretty) return pretty;
+
+  // Check relative prettyURL
+  const relPretty = valid.find(u => u.startsWith('/') && !u.startsWith('/wikiloc/'));
+  if (relPretty) return `https://es.wikiloc.com${relPretty}`;
+
+  return valid[0] || '';
+}
 
 /**
  * Extracts route metadata, geometry, and POIs from Wikiloc page HTML
@@ -41,11 +66,11 @@ export function parseWikilocHtml(html, originalUrl = '') {
   let maxElevationM = null;
   let minElevationM = null;
   let timeString = null;
-  let activity = 'Senderismo';
+  let rawActivity = '';
   let author = '';
   let location = '';
 
-  const measuresMatch = html.match(/spaMeasures:\s*(\{[\s\S]*?\}),/);
+  const measuresMatch = html.match(/spaMeasures\s*:\s*(\{[\s\S]*?\})\s*[,}\n]/);
   if (measuresMatch) {
     try {
       const measures = JSON.parse(measuresMatch[1]);
@@ -54,21 +79,45 @@ export function parseWikilocHtml(html, originalUrl = '') {
       if (measures.downhill != null) elevationLossM = Math.round(measures.downhill);
       if (measures.elevationMax != null) maxElevationM = Math.round(measures.elevationMax);
       if (measures.elevationMin != null) minElevationM = Math.round(measures.elevationMin);
-      if (measures.time) timeString = measures.time.trim();
+      if (measures.time) timeString = String(measures.time).trim();
     } catch (e) {
       console.warn('Error parseando spaMeasures:', e);
     }
   }
 
-  // Author and Activity
-  const authorMatch = html.match(/trailByAuthor":\s*"por&nbsp;([^"]+)"/);
+  // Author, Activity, Canonical URL, Pictogram class & Meta Description
+  const authorMatch = html.match(/trailByAuthor["']?\s*:\s*["'](?:por(?:&nbsp;|\s)+)?([^"']+)["']/i);
   if (authorMatch) author = authorMatch[1].trim();
 
-  const activityMatch = html.match(/trailPictogramText":\s*"([^"]+)"/);
-  if (activityMatch) activity = activityMatch[1].trim();
+  const activityMatch = html.match(/trailPictogramText["']?\s*:\s*["']([^"']+)["']/i);
+  if (activityMatch) rawActivity = activityMatch[1].trim();
 
-  const locationMatch = html.match(/class="trail-near"[^>]*>[\s\S]*?<p>cerca de&nbsp;([^<]+)<\/p>/i);
+  const canonicalMatch = html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i)
+    || html.match(/<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i);
+  const canonicalUrl = canonicalMatch ? canonicalMatch[1].trim() : '';
+
+  const metaDescMatch = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)
+    || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i);
+  const metaDescription = metaDescMatch ? metaDescMatch[1].trim() : '';
+
+  const pictogramClassMatch = html.match(/class=["']([^"']*(?:pictogram|activity-icon)[^"']*)["']/i);
+  const pictogramClass = pictogramClassMatch ? pictogramClassMatch[1] : '';
+
+  const locationMatch = html.match(/class="trail-near"[^>]*>[\s\S]*?<p>(?:cerca de(?:&nbsp;|\s)+)?([^<]+)<\/p>/i);
   if (locationMatch) location = locationMatch[1].trim();
+
+  const prettyUrl = rawTrail.prettyURL ? `https://es.wikiloc.com${rawTrail.prettyURL}` : '';
+  const bestUrl = pickBestUrl([canonicalUrl, prettyUrl, originalUrl]);
+
+  const detected = detectActivityProfile({
+    activity: rawActivity || rawTrail.activity || rawTrail.actName || '',
+    url: originalUrl,
+    prettyUrl,
+    canonicalUrl,
+    pictogramClass,
+    title: name,
+    metaDescription
+  });
 
   // 4. Parse waypoints (POIs)
   const rawWaypoints = parsed.waypoints || [];
@@ -88,11 +137,15 @@ export function parseWikilocHtml(html, originalUrl = '') {
     };
   });
 
+  const cleanTime = (timeString && timeString !== 'N/A' && timeString !== '--') ? timeString : '';
+
   return {
     id: String(rawTrail.spaId || ''),
-    url: originalUrl || (rawTrail.prettyURL ? `https://es.wikiloc.com${rawTrail.prettyURL}` : ''),
+    url: bestUrl,
     name,
-    activity,
+    activity: detected.activityName,
+    activityProfile: detected.profileKey,
+    activityEmoji: detected.emoji,
     author: author || 'Autor Wikiloc',
     location: location || 'Desconocido',
     distanceKm: distanceKm || 0,
@@ -100,7 +153,8 @@ export function parseWikilocHtml(html, originalUrl = '') {
     elevationLossM: elevationLossM || 0,
     maxElevationM: maxElevationM || 0,
     minElevationM: minElevationM || 0,
-    timeString: timeString || '',
+    timeString: cleanTime,
+    timeSource: cleanTime ? 'wikiloc' : 'estimated',
     isLoop: !!rawTrail.loop,
     geom: rawTrail.geom,
     waypoints
@@ -141,9 +195,11 @@ export function normalizeWikilocUrl(input) {
 }
 
 /**
- * Calculates elevation gain, max/min elevation, distance, and estimated hiking time from 3D coordinates [lon, lat, ele, time]
+ * Calculates elevation gain, max/min elevation, distance, and estimated duration
+ * adapted to the route's activity profile (moto, enduro, bike, hiking, etc.)
+ * from 3D coordinates [lon, lat, ele, time].
  */
-export function computeMetricsFromCoordinates(coordinates) {
+export function computeMetricsFromCoordinates(coordinates, activityProfileKey = 'hiking') {
   if (!coordinates || coordinates.length === 0) {
     return {
       distanceKm: 0,
@@ -151,7 +207,8 @@ export function computeMetricsFromCoordinates(coordinates) {
       elevationLossM: 0,
       maxElevationM: 0,
       minElevationM: 0,
-      timeString: '--'
+      timeString: '--',
+      activityProfile: getActivityProfile(activityProfileKey).key
     };
   }
 
@@ -200,23 +257,18 @@ export function computeMetricsFromCoordinates(coordinates) {
     }
   }
 
-  // Calculate estimated hiking time (Naismith's rule: 4 km/h + 1h per 400m elevation gain)
-  let timeString = '--';
-  if (totalDistanceKm > 0) {
-    const hours = (totalDistanceKm / 4.0) + ((hasElevations ? elevationGainM : 0) / 400.0);
-    const totalMinutes = Math.round(hours * 60);
-    const h = Math.floor(totalMinutes / 60);
-    const m = totalMinutes % 60;
-    timeString = h > 0 ? `${h}h ${m}min` : `${m}min`;
-  }
+  const roundedDist = parseFloat(totalDistanceKm.toFixed(2));
+  const roundedGain = hasElevations ? Math.round(elevationGainM) : 0;
+  const est = estimateTimeForActivity(roundedDist, roundedGain, activityProfileKey);
 
   return {
-    distanceKm: parseFloat(totalDistanceKm.toFixed(2)),
-    elevationGainM: hasElevations ? Math.round(elevationGainM) : 0,
+    distanceKm: roundedDist,
+    elevationGainM: roundedGain,
     elevationLossM: hasElevations ? Math.round(elevationLossM) : 0,
     maxElevationM: hasElevations ? Math.round(maxElevationM) : 0,
     minElevationM: hasElevations ? Math.round(minElevationM) : 0,
-    timeString
+    timeString: est.timeString,
+    activityProfile: getActivityProfile(activityProfileKey).key
   };
 }
 
@@ -249,17 +301,37 @@ export function parseMapDataObject(parsed, originalUrl = '') {
   let elevationLossM = measures.downhill != null ? Math.round(measures.downhill) : null;
   let maxElevationM = measures.elevationMax != null ? Math.round(measures.elevationMax) : null;
   let minElevationM = measures.elevationMin != null ? Math.round(measures.elevationMin) : null;
-  let timeString = measures.time ? measures.time.trim() : '';
+  let timeString = measures.time ? String(measures.time).trim() : (parsed.domTime ? String(parsed.domTime).trim() : '');
 
   if (distanceKm == null && rawTrail.bsd) distanceKm = parseFloat((rawTrail.bsd / 1000).toFixed(2));
   if (elevationGainM == null && rawTrail.bsu != null) elevationGainM = Math.round(rawTrail.bsu);
   if (elevationLossM == null && rawTrail.bsd_down != null) elevationLossM = Math.round(rawTrail.bsd_down);
 
+  const prettyUrl = rawTrail.prettyURL ? `https://es.wikiloc.com${rawTrail.prettyURL}` : '';
+  const bestUrl = pickBestUrl([parsed.canonicalUrl, parsed.finalUrl, prettyUrl, originalUrl]);
+
+  const rawTitle = rawTrail.nom || (parsed.title ? parsed.title.replace(/^Wikiloc\s*\|\s*/i, '').replace(/\|\s*Wikiloc$/i, '').trim() : '') || 'Ruta Wikiloc';
+
+  const detected = detectActivityProfile({
+    activity: parsed.activity || rawTrail.activity || rawTrail.actName || '',
+    url: originalUrl,
+    prettyUrl,
+    finalUrl: parsed.finalUrl || '',
+    canonicalUrl: parsed.canonicalUrl || '',
+    pictogramClass: parsed.pictogramClass || '',
+    title: parsed.title || rawTitle,
+    metaDescription: parsed.metaDescription || ''
+  });
+
+  const cleanTime = (timeString && timeString !== 'N/A' && timeString !== '--') ? timeString : '';
+
   return {
     id: String(rawTrail.spaId || ''),
-    url: originalUrl || (rawTrail.prettyURL ? `https://es.wikiloc.com${rawTrail.prettyURL}` : ''),
-    name: rawTrail.nom || parsed.title || 'Ruta Wikiloc',
-    activity: parsed.activity || 'Senderismo',
+    url: bestUrl,
+    name: rawTitle,
+    activity: detected.activityName,
+    activityProfile: detected.profileKey,
+    activityEmoji: detected.emoji,
     author: parsed.author || 'Autor Wikiloc',
     location: parsed.location || 'Localización de ruta',
     distanceKm: distanceKm || 0,
@@ -267,7 +339,8 @@ export function parseMapDataObject(parsed, originalUrl = '') {
     elevationLossM: elevationLossM || 0,
     maxElevationM: maxElevationM || 0,
     minElevationM: minElevationM || 0,
-    timeString: timeString || '',
+    timeString: cleanTime,
+    timeSource: cleanTime ? 'wikiloc' : 'estimated',
     isLoop: !!rawTrail.loop,
     geom: rawTrail.geom,
     waypoints
